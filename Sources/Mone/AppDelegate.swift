@@ -1,7 +1,9 @@
 @preconcurrency import AppKit
 import ApplicationServices
 import Carbon.HIToolbox
+import Combine
 import MoneCore
+import ServiceManagement
 import SwiftUI
 
 private final class BoardPanel: NSPanel {
@@ -33,6 +35,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var isHiding = false
     private var previousApp: NSRunningApplication?
     private var didPromptAccessibility = false
+    private var cancellables = Set<AnyCancellable>()
 
     private let boardHeight: CGFloat = 300
 
@@ -74,6 +77,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
 
         configureStatusItem()
+        statusItem.isVisible = !appSettings.hideMenuBarIcon
+        writeFinderConfig()
         configureBoardPanel()
         configureHotKey()
         monitor.start()
@@ -191,8 +196,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         )
         // 面板显示期间单独拦截 Esc：面板不抢焦点时也能关闭。
         escHotKey.onPress = { [weak self] in
-            self?.hideBoard()
+            guard let self, self.contentModel.editingItemID == nil else { return }
+            self.hideBoard()
         }
+        // 名字就地编辑期间让 Esc 交给输入框取消，而不是关闭面板。
+        contentModel.$editingItemID
+            .dropFirst()
+            .sink { [weak self] editingID in
+                guard let self, self.boardPanel.isVisible else { return }
+                if editingID == nil {
+                    self.escHotKey.register(keyCode: UInt32(kVK_Escape), modifiers: 0)
+                } else {
+                    self.escHotKey.unregister()
+                }
+            }
+            .store(in: &cancellables)
     }
 
     private func targetScreen() -> NSScreen {
@@ -217,6 +235,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard !boardPanel.isVisible, !isHiding else { return }
         contentModel.isSearching = false
         contentModel.query = ""
+        contentModel.editingItemID = nil
         capturePreviousApp()
         let screen = targetScreen()
         let target = boardFrame(for: screen)
@@ -238,6 +257,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
+    /// 面板收起前保存正在编辑的名字，避免输入内容丢失。
+    private func commitActiveRename() {
+        guard let id = contentModel.editingItemID else { return }
+        if let item = store.items.first(where: { $0.id == id }) {
+            store.rename(item, to: contentModel.editingName)
+        }
+        contentModel.editingItemID = nil
+    }
+
     // 面板不激活 Mone，保留原应用为当前应用，光标不会消失。
     private func capturePreviousApp() {
         guard let front = NSWorkspace.shared.frontmostApplication,
@@ -250,6 +278,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func hideBoard() {
         guard boardPanel.isVisible, !isHiding else { return }
+        commitActiveRename()
         isHiding = true
         escHotKey.unregister()
         removeEventMonitors()
@@ -276,6 +305,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if let local = NSEvent.addLocalMonitorForEvents(matching: .keyDown, handler: { [weak self] event in
             guard let self else { return event }
             if event.keyCode == 53 {
+                if self.contentModel.editingItemID != nil {
+                    return event
+                }
                 self.hideBoard()
                 return nil
             }
@@ -363,15 +395,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 sync: sync,
                 onApply: { [weak self] in self?.applySettings() },
                 onHotKeyChanged: { [weak self] in self?.applyHotKey() },
-                onClearHistory: { [weak self] in self?.store.clearAll() }
+                onClearHistory: { [weak self] in self?.store.clearAll() },
+                onHideMenuBarChanged: { [weak self] hidden in
+                    self?.statusItem.isVisible = !hidden
+                },
+                onLaunchAtLoginChanged: { [weak self] enabled in
+                    self?.applyLaunchAtLogin(enabled)
+                },
+                onFinderMenuChanged: { [weak self] enabled in
+                    self?.applyFinderExtension(enabled)
+                },
+                onFinderItemsChanged: { [weak self] in
+                    self?.writeFinderConfig()
+                }
             )
             let window = NSWindow(
-                contentRect: NSRect(x: 0, y: 0, width: 500, height: 640),
-                styleMask: [.titled, .closable],
+                contentRect: NSRect(x: 0, y: 0, width: 620, height: 560),
+                styleMask: [.titled, .closable, .fullSizeContentView],
                 backing: .buffered,
                 defer: false
             )
             window.title = "Mone 设置"
+            window.titleVisibility = .hidden
+            window.titlebarAppearsTransparent = true
+            window.titlebarSeparatorStyle = .none
+            window.isMovableByWindowBackground = true
             window.contentViewController = NSHostingController(rootView: view)
             window.isReleasedWhenClosed = false
             window.delegate = self
@@ -387,6 +435,241 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard let window = notification.object as? NSWindow, window === settingsWindow else { return }
         settingsWindow = nil
         hotKey.register(keyCode: appSettings.hotKeyKeyCode, modifiers: appSettings.hotKeyModifiers)
+    }
+
+    // MARK: - 启动项与 Finder 扩展
+
+    private func applyLaunchAtLogin(_ enabled: Bool) {
+        let service = SMAppService.mainApp
+        do {
+            if enabled {
+                if service.status != .enabled {
+                    try service.register()
+                }
+                if service.status == .requiresApproval {
+                    presentAlert(
+                        title: "需要在系统设置中允许",
+                        message: "请在 系统设置 → 通用 → 登录项与扩展 中允许 Mone 开机启动。"
+                    )
+                }
+            } else if service.status != .notRegistered {
+                try service.unregister()
+            }
+        } catch {
+            appSettings.launchAtLogin = service.status == .enabled || service.status == .requiresApproval
+            presentAlert(title: "无法修改开机启动", message: error.localizedDescription)
+        }
+    }
+
+    private func applyFinderExtension(_ enabled: Bool) {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/pluginkit")
+        process.arguments = ["-e", enabled ? "use" : "ignore", "-i", "com.local.mone.finder"]
+        do {
+            try process.run()
+        } catch {
+            appSettings.finderMenuEnabled = !enabled
+            presentAlert(title: "无法修改 Finder 扩展", message: error.localizedDescription)
+            return
+        }
+        process.waitUntilExit()
+        if process.terminationStatus != 0 {
+            appSettings.finderMenuEnabled = !enabled
+            presentAlert(title: "无法修改 Finder 扩展", message: "pluginkit 退出码 \(process.terminationStatus)")
+        }
+    }
+
+    // 扩展在沙盒内运行，通过它自己的容器共享菜单开关。
+    private func writeFinderConfig() {
+        let payload: [String: Bool] = [
+            "newFile": appSettings.finderNewFileEnabled,
+            "terminal": appSettings.finderTerminalEnabled
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: payload) else { return }
+        let url = URL(fileURLWithPath: NSHomeDirectory())
+            .appendingPathComponent("Library/Containers/com.local.mone.finder/Data/Library/Preferences/mone-finder.json")
+        try? FileManager.default.createDirectory(
+            at: url.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        try? data.write(to: url)
+    }
+
+    private func presentAlert(title: String, message: String) {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = message
+        alert.runModal()
+    }
+
+    // MARK: - Finder 右键
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        for url in urls where url.scheme?.lowercased() == "mone" {
+            handleMoneURL(url)
+        }
+    }
+
+    private func handleMoneURL(_ url: URL) {
+        guard let command = url.host?.lowercased(),
+              let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return }
+        let items = components.queryItems ?? []
+        func path(_ name: String) -> String? {
+            items.first { $0.name == name }?.value.flatMap { $0.isEmpty ? nil : $0 }
+        }
+        guard var directory = path("targeted").map({ URL(fileURLWithPath: $0) }) else { return }
+        // 右键的是单个文件夹时，以该文件夹为目标。
+        if let selected = path("selected") {
+            var isDirectory: ObjCBool = false
+            if FileManager.default.fileExists(atPath: selected, isDirectory: &isDirectory), isDirectory.boolValue {
+                directory = URL(fileURLWithPath: selected)
+            }
+        }
+
+        switch command {
+        case "newfile":
+            promptNewFile(in: directory)
+        case "terminal":
+            openTerminal(at: directory)
+        default:
+            break
+        }
+    }
+
+    private func promptNewFile(in directory: URL) {
+        guard let name = runCompactPrompt(initialValue: "未命名.txt",
+                                          placeholder: "文件名",
+                                          confirmTitle: "创建") else { return }
+        guard !name.contains("/") else {
+            NSSound.beep()
+            return
+        }
+
+        let url = directory.appendingPathComponent(name)
+        if !FileManager.default.fileExists(atPath: url.path) {
+            guard FileManager.default.createFile(atPath: url.path, contents: Data()) else {
+                NSSound.beep()
+                return
+            }
+        }
+        NSWorkspace.shared.activateFileViewerSelecting([url])
+    }
+
+    /// 精简输入面板：只有输入框和取消 / 确认按钮。
+    private func runCompactPrompt(initialValue: String,
+                                  placeholder: String,
+                                  confirmTitle: String) -> String? {
+        NSApp.activate(ignoringOtherApps: true)
+
+        let width: CGFloat = 300
+        let height: CGFloat = 92
+        let panel = NewFilePanel(contentRect: NSRect(x: 0, y: 0, width: width, height: height),
+                                 styleMask: [.borderless],
+                                 backing: .buffered,
+                                 defer: false)
+        panel.isReleasedWhenClosed = false
+        panel.level = .modalPanel
+        panel.hasShadow = true
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: width, height: height))
+        container.wantsLayer = true
+        container.layer?.cornerRadius = 12
+        container.layer?.cornerCurve = .continuous
+        container.layer?.masksToBounds = true
+        container.layer?.borderWidth = 0.5
+        container.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.5).cgColor
+        panel.contentView = container
+
+        let background = NSVisualEffectView(frame: container.bounds)
+        background.autoresizingMask = [.width, .height]
+        background.material = .popover
+        background.blendingMode = .behindWindow
+        background.state = .active
+        background.wantsLayer = true
+        background.layer?.cornerRadius = 12
+        background.layer?.cornerCurve = .continuous
+        background.layer?.masksToBounds = true
+        container.addSubview(background)
+
+        let field = NSTextField(frame: NSRect(x: 16, y: 50, width: width - 32, height: 24))
+        field.stringValue = initialValue
+        field.placeholderString = placeholder
+        field.font = .systemFont(ofSize: 13)
+        field.target = self
+        field.action = #selector(confirmNewFilePanel)
+        background.addSubview(field)
+
+        let confirmButton = PillButton(title: confirmTitle, target: self, action: #selector(confirmNewFilePanel))
+        confirmButton.frame = NSRect(x: width - 16 - 130, y: 10, width: 130, height: 30)
+        stylePill(confirmButton, background: .controlAccentColor, foreground: .white)
+        confirmButton.keyEquivalent = "\r"
+        background.addSubview(confirmButton)
+
+        let cancelButton = PillButton(title: "取消", target: self, action: #selector(cancelNewFilePanel))
+        cancelButton.frame = NSRect(x: 16, y: 10, width: 130, height: 30)
+        stylePill(cancelButton, background: NSColor.labelColor.withAlphaComponent(0.07), foreground: .labelColor)
+        cancelButton.keyEquivalent = "\u{1b}"
+        background.addSubview(cancelButton)
+
+        let mouseScreen = NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main
+        if let visible = mouseScreen?.visibleFrame {
+            panel.setFrameOrigin(NSPoint(x: visible.midX - width / 2,
+                                         y: visible.midY - height / 2))
+        } else {
+            panel.center()
+        }
+
+        panel.makeKeyAndOrderFront(nil)
+        panel.makeFirstResponder(field)
+        field.selectText(nil)
+
+        let response = NSApp.runModal(for: panel)
+        panel.orderOut(nil)
+
+        guard response == .OK else { return nil }
+        let value = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !value.isEmpty else {
+            NSSound.beep()
+            return nil
+        }
+        return value
+    }
+
+    private func stylePill(_ button: NSButton, background: NSColor, foreground: NSColor) {
+        button.isBordered = false
+        button.wantsLayer = true
+        button.layer?.cornerRadius = 15
+        button.layer?.cornerCurve = .continuous
+        button.layer?.backgroundColor = background.cgColor
+
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.alignment = .center
+        button.attributedTitle = NSAttributedString(
+            string: button.title,
+            attributes: [
+                .foregroundColor: foreground,
+                .font: NSFont.systemFont(ofSize: 13, weight: .medium),
+                .paragraphStyle: paragraph
+            ]
+        )
+    }
+
+    @objc private func confirmNewFilePanel() {
+        NSApp.stopModal(withCode: .OK)
+    }
+
+    @objc private func cancelNewFilePanel() {
+        NSApp.stopModal(withCode: .cancel)
+    }
+
+    private func openTerminal(at directory: URL) {
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.activates = true
+        let iTerm = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.googlecode.iterm2")
+        let app = iTerm ?? URL(fileURLWithPath: "/System/Applications/Utilities/Terminal.app")
+        NSWorkspace.shared.open([directory], withApplicationAt: app, configuration: configuration) { _, _ in }
     }
 
     // MARK: - Clipboard
@@ -449,18 +732,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func promptNewCategory() {
         hideBoard()
 
-        let alert = NSAlert()
-        alert.messageText = "新建分类"
-        alert.informativeText = "输入分类名称后，可把剪贴板卡片移动到该分类。"
-        alert.addButton(withTitle: "创建")
-        alert.addButton(withTitle: "取消")
-        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 220, height: 24))
-        field.placeholderString = "分类名称，例如 git"
-        alert.accessoryView = field
-
-        NSApp.activate(ignoringOtherApps: true)
-        guard alert.runModal() == .alertFirstButtonReturn,
-              let category = categoryStore.add(name: field.stringValue) else {
+        guard let name = runCompactPrompt(initialValue: "",
+                                          placeholder: "分类名称，例如 git",
+                                          confirmTitle: "创建"),
+              let category = categoryStore.add(name: name) else {
             return
         }
         contentModel.tab = .category(category.id)
@@ -533,6 +808,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         alert.messageText = "快捷键不可用"
         alert.informativeText = "这个组合键可能已被系统或其他应用占用，请换一个。"
         alert.runModal()
+    }
+}
+
+// 无边框面板默认不能成为 key window，新建文件输入框需要。
+private final class NewFilePanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { true }
+}
+
+// 自绘胶囊按钮：按下时轻微变淡，给出点击反馈。
+private final class PillButton: NSButton {
+    override func highlight(_ flag: Bool) {
+        super.highlight(flag)
+        alphaValue = flag ? 0.7 : 1
     }
 }
 

@@ -27,6 +27,11 @@ final class ContentModel: ObservableObject {
     @Published var copiedID: UUID?
     @Published var showClearConfirm = false
     @Published var tab: BoardTab = .all
+    @Published var draggingCategoryID: UUID?
+    @Published var draggingItemID: UUID?
+    @Published var dropTargetCategoryID: UUID?
+    @Published var editingItemID: UUID?
+    @Published var editingName = ""
     @Published private(set) var hiddenBuiltinTabs: Set<BuiltinTab>
 
     private static let hiddenTabsKey = "mone.hiddenBuiltinTabs"

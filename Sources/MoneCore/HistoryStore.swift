@@ -110,6 +110,13 @@ public final class HistoryStore: ObservableObject {
         save()
     }
 
+    public func rename(_ item: ClipItem, to name: String) {
+        guard let index = items.firstIndex(where: { $0.id == item.id }) else { return }
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        items[index].customName = trimmed.isEmpty ? nil : trimmed
+        save()
+    }
+
     public func clearCategory(_ categoryID: UUID) {
         var changed = false
         for index in items.indices where items[index].categoryID == categoryID {

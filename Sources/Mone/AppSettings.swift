@@ -1,5 +1,6 @@
 import Foundation
 import MoneCore
+import ServiceManagement
 
 final class AppSettings: ObservableObject {
     static let retentionTitles = ["天", "周", "个月", "年", "永久"]
@@ -11,6 +12,11 @@ final class AppSettings: ObservableObject {
     @Published var hotKeyKeyCode: UInt32
     @Published var hotKeyModifiers: UInt32
     @Published var retentionIndex: Int
+    @Published var hideMenuBarIcon: Bool
+    @Published var launchAtLogin: Bool
+    @Published var finderMenuEnabled: Bool
+    @Published var finderNewFileEnabled: Bool
+    @Published var finderTerminalEnabled: Bool
 
     // 设置窗口的临时状态（不持久化）。
     @Published var isRecordingHotKey = false
@@ -50,6 +56,14 @@ final class AppSettings: ObservableObject {
         hotKeyModifiers = UInt32(defaults.object(forKey: "mone.hotKey.modifiers") as? Int ?? (256 | 512))
         // 默认永久保留，避免升级后误删历史。
         retentionIndex = min(max(defaults.object(forKey: "mone.retention.index") as? Int ?? 4, 0), 4)
+
+        hideMenuBarIcon = defaults.bool(forKey: "mone.hideStatusItem")
+        // 开机启动以系统登录项状态为准。
+        let loginStatus = SMAppService.mainApp.status
+        launchAtLogin = loginStatus == .enabled || loginStatus == .requiresApproval
+        finderMenuEnabled = defaults.object(forKey: "mone.finder.menuEnabled") as? Bool ?? true
+        finderNewFileEnabled = defaults.object(forKey: "mone.finder.newFile") as? Bool ?? true
+        finderTerminalEnabled = defaults.object(forKey: "mone.finder.terminal") as? Bool ?? true
     }
 
     var syncSettings: SyncSettings {
@@ -80,6 +94,15 @@ final class AppSettings: ObservableObject {
         defaults.set(Int(hotKeyKeyCode), forKey: "mone.hotKey.keyCode")
         defaults.set(Int(hotKeyModifiers), forKey: "mone.hotKey.modifiers")
         defaults.set(retentionIndex, forKey: "mone.retention.index")
+        saveGeneral()
+    }
+
+    // 开关类设置即时生效，单独持久化，不依赖「保存并应用」。
+    func saveGeneral() {
+        defaults.set(hideMenuBarIcon, forKey: "mone.hideStatusItem")
+        defaults.set(finderMenuEnabled, forKey: "mone.finder.menuEnabled")
+        defaults.set(finderNewFileEnabled, forKey: "mone.finder.newFile")
+        defaults.set(finderTerminalEnabled, forKey: "mone.finder.terminal")
     }
 
     static func randomCode() -> String {

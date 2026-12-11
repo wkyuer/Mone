@@ -17,6 +17,7 @@ public struct ClipItem: Identifiable, Codable, Equatable, Sendable {
     public var hash: String
     public var categoryID: UUID?
     public var useCount: Int?
+    public var customName: String?
 
     public init(
         id: UUID = UUID(),
@@ -28,7 +29,8 @@ public struct ClipItem: Identifiable, Codable, Equatable, Sendable {
         sourceDevice: String? = nil,
         hash: String,
         categoryID: UUID? = nil,
-        useCount: Int? = nil
+        useCount: Int? = nil,
+        customName: String? = nil
     ) {
         self.id = id
         self.kind = kind
@@ -40,15 +42,19 @@ public struct ClipItem: Identifiable, Codable, Equatable, Sendable {
         self.hash = hash
         self.categoryID = categoryID
         self.useCount = useCount
+        self.customName = customName
     }
 
     public var searchableText: String {
+        let base: String
         switch kind {
         case .text:
-            return text ?? ""
+            base = text ?? ""
         case .image:
-            return "图片 image"
+            base = "图片 image"
         }
+        guard let customName, !customName.isEmpty else { return base }
+        return customName + " " + base
     }
 
     public var usage: Int {

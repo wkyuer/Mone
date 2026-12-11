@@ -170,7 +170,7 @@ public final class LanSync: ObservableObject {
     private func startBrowser() {
         let parameters = NWParameters.tcp
         parameters.includePeerToPeer = true
-        let browser = NWBrowser(for: .bonjour(type: serviceType, domain: nil), using: parameters)
+        let browser = NWBrowser(for: .bonjourWithTXTRecord(type: serviceType, domain: nil), using: parameters)
         browser.stateUpdateHandler = { [weak self] state in
             guard let self else { return }
             if case .failed(let error) = state {

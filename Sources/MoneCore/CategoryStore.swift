@@ -53,6 +53,16 @@ public final class CategoryStore: ObservableObject {
         save()
     }
 
+    // 拖动排序：把 id 移到 targetID 的位置，from < to 时落在目标之后，否则落在目标之前。
+    public func move(_ id: UUID, to targetID: UUID) {
+        guard id != targetID,
+              let from = categories.firstIndex(where: { $0.id == id }),
+              let to = categories.firstIndex(where: { $0.id == targetID }) else { return }
+        let item = categories.remove(at: from)
+        categories.insert(item, at: to)
+        save()
+    }
+
     private func load() {
         guard let data = try? Data(contentsOf: file),
               let decoded = try? JSONDecoder().decode([ClipCategory].self, from: data) else {

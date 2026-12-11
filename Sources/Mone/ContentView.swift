@@ -2,6 +2,7 @@ import AppKit
 import ApplicationServices
 import MoneCore
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct ContentView: View {
     @ObservedObject var model: ContentModel
@@ -109,7 +110,13 @@ struct ContentView: View {
                     }
             }
             ForEach(categories.categories) { category in
-                tabPill(for: .category(category.id), title: category.name, color: Color(hex: category.colorHex))
+                tabPill(
+                    for: .category(category.id),
+                    title: category.name,
+                    color: Color(hex: category.colorHex),
+                    dropHighlighted: model.draggingItemID != nil && model.dropTargetCategoryID == category.id,
+                    draggedSelf: model.draggingCategoryID == category.id
+                )
                     .contextMenu {
                         Menu("修改颜色") {
                             ForEach(CategoryStore.colorOptions) { option in
@@ -128,6 +135,22 @@ struct ContentView: View {
                             }
                         }
                     }
+                    .onDrag {
+                        model.draggingCategoryID = category.id
+                        model.draggingItemID = nil
+                        model.dropTargetCategoryID = nil
+                        return NSItemProvider(object: category.id.uuidString as NSString)
+                    }
+                    .onDrop(
+                        of: [.text],
+                        delegate: CategoryDropDelegate(
+                            targetID: category.id,
+                            store: categories,
+                            history: store,
+                            model: model
+                        )
+                    )
+                    .help("拖动可调整分类顺序，也可把卡片拖到这里")
             }
         }
         .padding(.vertical, 2)
@@ -218,29 +241,37 @@ struct ContentView: View {
         )
     }
 
-    private func tabPill(for tab: BoardTab, title: String, color: Color) -> some View {
+    private func tabPill(for tab: BoardTab,
+                         title: String,
+                         color: Color,
+                         dropHighlighted: Bool = false,
+                         draggedSelf: Bool = false) -> some View {
         let selected = model.tab == tab
-        return Button { model.tab = tab } label: {
-            HStack(spacing: 5) {
-                Circle()
-                    .fill(color)
-                    .frame(width: 6, height: 6)
-                Text(title)
-                    .font(.system(size: 11))
-                    .lineLimit(1)
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
-            .background(
-                Capsule().fill(selected ? color.opacity(0.16) : Color.clear)
-            )
-            .overlay(
-                Capsule().strokeBorder(selected ? color.opacity(0.35) : Color.clear, lineWidth: 1)
-            )
-            .contentShape(Capsule())
+        let emphasized = selected || dropHighlighted
+        return HStack(spacing: 5) {
+            Circle()
+                .fill(color)
+                .frame(width: 6, height: 6)
+            Text(title)
+                .font(.system(size: 11))
+                .lineLimit(1)
         }
-        .buttonStyle(.plain)
-        .foregroundStyle(selected ? Color.primary : Color.secondary)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .background(
+            Capsule().fill(dropHighlighted ? color.opacity(0.22) : (selected ? color.opacity(0.16) : Color.clear))
+        )
+        .overlay(
+            Capsule().strokeBorder(
+                dropHighlighted ? color.opacity(0.7) : (selected ? color.opacity(0.35) : Color.clear),
+                lineWidth: 1
+            )
+        )
+        .contentShape(Capsule())
+        .onTapGesture { model.tab = tab }
+        .foregroundStyle(emphasized ? Color.primary : Color.secondary)
+        .opacity(dropHighlighted || draggedSelf ? 0.6 : 1)
+        .accessibilityAddTraits(.isButton)
     }
 
     private var syncIndicator: some View {
@@ -353,14 +384,38 @@ struct ContentView: View {
         .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         .onTapGesture { copy(item) }
         .contextMenu { contextMenu(for: item) }
+        .onDrag {
+            model.draggingItemID = item.id
+            model.draggingCategoryID = nil
+            model.dropTargetCategoryID = nil
+            return NSItemProvider(object: item.id.uuidString as NSString)
+        }
         .help(tooltip(for: item))
     }
 
     private func cardHeader(_ item: ClipItem) -> some View {
         HStack(spacing: 6) {
-            Text(item.kind == .text ? "文本" : "图片")
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(.white)
+            if model.editingItemID == item.id {
+                InlineNameField(
+                    text: $model.editingName,
+                    onCommit: { commitRename(item) },
+                    onCancel: { model.editingItemID = nil }
+                )
+                .frame(width: 112, height: 16)
+                .padding(.horizontal, 4)
+                .background(
+                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                        .fill(.white.opacity(0.22))
+                )
+            } else {
+                Text(item.customName ?? (item.kind == .text ? "文本" : "图片"))
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .onTapGesture { beginRename(item) }
+                    .help("点击修改名字")
+            }
             if item.isPinned {
                 Image(systemName: "pin.fill")
                     .font(.system(size: 9))
@@ -473,12 +528,162 @@ struct ContentView: View {
     }()
 
     private func copy(_ item: ClipItem) {
+        flushActiveRename()
         onCopy(item)
         model.copiedID = item.id
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
             if model.copiedID == item.id {
                 model.copiedID = nil
             }
+        }
+    }
+
+    private func beginRename(_ item: ClipItem) {
+        flushActiveRename()
+        model.editingName = item.customName ?? ""
+        model.editingItemID = item.id
+    }
+
+    private func commitRename(_ item: ClipItem) {
+        guard model.editingItemID == item.id else { return }
+        store.rename(item, to: model.editingName)
+        model.editingItemID = nil
+    }
+
+    private func flushActiveRename() {
+        guard let id = model.editingItemID else { return }
+        if let item = store.items.first(where: { $0.id == id }) {
+            store.rename(item, to: model.editingName)
+        }
+        model.editingItemID = nil
+    }
+}
+
+private struct CategoryDropDelegate: DropDelegate {
+    let targetID: UUID
+    let store: CategoryStore
+    let history: HistoryStore
+    let model: ContentModel
+
+    func dropEntered(info: DropInfo) {
+        if model.draggingItemID != nil {
+            model.dropTargetCategoryID = targetID
+            return
+        }
+        guard let source = model.draggingCategoryID, source != targetID else { return }
+        MainActor.assumeIsolated {
+            withAnimation(.easeInOut(duration: 0.15)) {
+                store.move(source, to: targetID)
+            }
+        }
+    }
+
+    func dropExited(info: DropInfo) {
+        if model.dropTargetCategoryID == targetID {
+            model.dropTargetCategoryID = nil
+        }
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        DropProposal(operation: .move)
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        if let itemID = model.draggingItemID,
+           let item = history.items.first(where: { $0.id == itemID }) {
+            history.assign(categoryID: targetID, to: item)
+        }
+        model.draggingItemID = nil
+        model.draggingCategoryID = nil
+        model.dropTargetCategoryID = nil
+        return true
+    }
+}
+
+private struct InlineNameField: NSViewRepresentable {
+    @Binding var text: String
+    var onCommit: () -> Void
+    var onCancel: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(text: $text, onCommit: onCommit, onCancel: onCancel)
+    }
+
+    func makeNSView(context: Context) -> NSTextField {
+        let field = InlineTextField(string: text)
+        field.isBordered = false
+        field.drawsBackground = false
+        field.focusRingType = .none
+        field.font = .systemFont(ofSize: 11, weight: .medium)
+        field.textColor = .white
+        field.placeholderString = "名称"
+        field.lineBreakMode = .byTruncatingTail
+        field.delegate = context.coordinator
+        field.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        return field
+    }
+
+    /// 非激活面板里点击头部即编辑，需要自己把窗口设为 key 并接管第一响应者。
+    private final class InlineTextField: NSTextField {
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            guard window != nil else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, let window = self.window else { return }
+                window.makeKey()
+                window.makeFirstResponder(self)
+                self.currentEditor()?.selectAll(nil)
+            }
+        }
+
+        override func mouseDown(with event: NSEvent) {
+            window?.makeKey()
+            window?.makeFirstResponder(self)
+            super.mouseDown(with: event)
+        }
+    }
+
+    func updateNSView(_ nsView: NSTextField, context: Context) {
+        if nsView.stringValue != text {
+            nsView.stringValue = text
+        }
+    }
+
+    final class Coordinator: NSObject, NSTextFieldDelegate {
+        private let text: Binding<String>
+        private let onCommit: () -> Void
+        private let onCancel: () -> Void
+        private var finished = false
+
+        init(text: Binding<String>, onCommit: @escaping () -> Void, onCancel: @escaping () -> Void) {
+            self.text = text
+            self.onCommit = onCommit
+            self.onCancel = onCancel
+        }
+
+        func controlTextDidChange(_ obj: Notification) {
+            guard let field = obj.object as? NSTextField else { return }
+            text.wrappedValue = field.stringValue
+        }
+
+        func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+            if commandSelector == #selector(NSResponder.insertNewline(_:)) {
+                finished = true
+                onCommit()
+                return true
+            }
+            if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
+                finished = true
+                onCancel()
+                return true
+            }
+            return false
+        }
+
+        func controlTextDidEndEditing(_ obj: Notification) {
+            guard !finished else { return }
+            finished = true
+            onCommit()
         }
     }
 }
