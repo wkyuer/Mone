@@ -4,6 +4,7 @@ import Carbon.HIToolbox
 import Combine
 import MoneCore
 import ServiceManagement
+import os
 import SwiftUI
 
 private final class BoardPanel: NSPanel {
@@ -24,6 +25,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let monitor = ClipboardMonitor()
     private let hotKey = HotKeyManager()
     private let escHotKey = HotKeyManager(signature: 0x4D4F4E45)
+    private let leftHotKey = HotKeyManager(signature: 0x4D4E564C)
+    private let rightHotKey = HotKeyManager(signature: 0x4D4E5652)
+    private let returnHotKey = HotKeyManager(signature: 0x4D4E5654)
+    private let keypadEnterHotKey = HotKeyManager(signature: 0x4D4E5645)
+    private let navigationGate = NavigationGate()
     private let contentModel = ContentModel()
 
     private var sync: LanSync!
@@ -32,6 +38,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var settingsWindow: NSWindow?
     private var activity: NSObjectProtocol?
     private var eventMonitors: [Any] = []
+    private var keyTap: CFMachPort?
+    private var keyTapRunLoopSource: CFRunLoopSource?
+    private var navigationUsesHotKeys = false
     private var isHiding = false
     private var previousApp: NSRunningApplication?
     private var didPromptAccessibility = false
@@ -97,6 +106,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         monitor.stop()
         sync.stop()
         removeEventMonitors()
+        removeNavigationKeys()
         DistributedNotificationCenter.default().removeObserver(self)
         if let activity {
             ProcessInfo.processInfo.endActivity(activity)
@@ -199,15 +209,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard let self, self.contentModel.editingItemID == nil else { return }
             self.hideBoard()
         }
+        leftHotKey.onPress = { [weak self] in self?.moveBoardSelection(by: -1) }
+        rightHotKey.onPress = { [weak self] in self?.moveBoardSelection(by: 1) }
+        returnHotKey.onPress = { [weak self] in self?.copySelectedItem() }
+        keypadEnterHotKey.onPress = { [weak self] in self?.copySelectedItem() }
         // 名字就地编辑期间让 Esc 交给输入框取消，而不是关闭面板。
         contentModel.$editingItemID
             .dropFirst()
             .sink { [weak self] editingID in
                 guard let self, self.boardPanel.isVisible else { return }
+                self.navigationGate.set(editing: editingID != nil)
                 if editingID == nil {
                     self.escHotKey.register(keyCode: UInt32(kVK_Escape), modifiers: 0)
+                    if self.navigationUsesHotKeys {
+                        self.registerNavigationHotKeys()
+                    }
                 } else {
                     self.escHotKey.unregister()
+                    self.unregisterNavigationHotKeys()
                 }
             }
             .store(in: &cancellables)
@@ -236,6 +255,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         contentModel.isSearching = false
         contentModel.query = ""
         contentModel.editingItemID = nil
+        contentModel.selectedID = contentModel.visibleItems(in: store.items).first?.id
         capturePreviousApp()
         let screen = targetScreen()
         let target = boardFrame(for: screen)
@@ -247,6 +267,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // 只显示、不夺取键盘焦点，原应用的光标保持闪烁；点击面板后才成为 key window。
         boardPanel.orderFrontRegardless()
         installEventMonitors()
+        installNavigationKeys()
         escHotKey.register(keyCode: UInt32(kVK_Escape), modifiers: 0)
 
         NSAnimationContext.runAnimationGroup { context in
@@ -282,6 +303,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         isHiding = true
         escHotKey.unregister()
         removeEventMonitors()
+        removeNavigationKeys()
         var target = boardPanel.frame
         target.origin.y -= boardHeight + 24
 
@@ -300,6 +322,132 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
+    /// 面板不抢焦点，左右键和回车由会话级事件监听吃掉；没有辅助功能权限时退回全局热键。
+    private func installNavigationKeys() {
+        removeNavigationKeys()
+        navigationGate.setOnKey { [weak self] keyCode in
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    self?.performNavigationKey(keyCode)
+                }
+            }
+        }
+        navigationGate.set(enabled: true, editing: contentModel.editingItemID != nil)
+        let mask = CGEventMask(1 << CGEventType.keyDown.rawValue)
+        let callback: CGEventTapCallBack = { _, type, event, userInfo in
+            guard let userInfo else { return Unmanaged.passUnretained(event) }
+            let gate = Unmanaged<NavigationGate>.fromOpaque(userInfo).takeUnretainedValue()
+            if gate.reenableIfNeeded(type) {
+                return Unmanaged.passUnretained(event)
+            }
+            let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
+            guard gate.handle(keyCode: keyCode, flags: event.flags) else {
+                return Unmanaged.passUnretained(event)
+            }
+            return nil
+        }
+        guard let tap = CGEvent.tapCreate(
+            tap: .cgSessionEventTap,
+            place: .headInsertEventTap,
+            options: .defaultTap,
+            eventsOfInterest: mask,
+            callback: callback,
+            userInfo: Unmanaged.passUnretained(navigationGate).toOpaque()
+        ) else {
+            navigationUsesHotKeys = true
+            let leftOK = leftHotKey.register(keyCode: UInt32(kVK_LeftArrow), modifiers: 0)
+            let rightOK = rightHotKey.register(keyCode: UInt32(kVK_RightArrow), modifiers: 0)
+            returnHotKey.register(keyCode: UInt32(kVK_Return), modifiers: 0)
+            keypadEnterHotKey.register(keyCode: UInt32(kVK_ANSI_KeypadEnter), modifiers: 0)
+            if !leftOK || !rightOK {
+                boardPanel.makeKey()
+            }
+            return
+        }
+        navigationUsesHotKeys = false
+        keyTap = tap
+        navigationGate.storeTap(tap)
+        let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
+        keyTapRunLoopSource = source
+        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        CGEvent.tapEnable(tap: tap, enable: true)
+    }
+
+    private func removeNavigationKeys() {
+        navigationGate.set(enabled: false)
+        navigationUsesHotKeys = false
+        unregisterNavigationHotKeys()
+        if let keyTapRunLoopSource {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), keyTapRunLoopSource, .commonModes)
+            self.keyTapRunLoopSource = nil
+        }
+        if let keyTap {
+            CGEvent.tapEnable(tap: keyTap, enable: false)
+        }
+        navigationGate.storeTap(nil)
+        keyTap = nil
+    }
+
+    private func registerNavigationHotKeys() {
+        leftHotKey.register(keyCode: UInt32(kVK_LeftArrow), modifiers: 0)
+        rightHotKey.register(keyCode: UInt32(kVK_RightArrow), modifiers: 0)
+        returnHotKey.register(keyCode: UInt32(kVK_Return), modifiers: 0)
+        keypadEnterHotKey.register(keyCode: UInt32(kVK_ANSI_KeypadEnter), modifiers: 0)
+    }
+
+    private func unregisterNavigationHotKeys() {
+        leftHotKey.unregister()
+        rightHotKey.unregister()
+        returnHotKey.unregister()
+        keypadEnterHotKey.unregister()
+    }
+
+    private func consumePanelKey(_ event: NSEvent) -> Bool {
+        guard contentModel.editingItemID == nil else { return false }
+        let modifiers = event.modifierFlags.intersection([.command, .shift, .option, .control])
+        guard modifiers.isEmpty else { return false }
+        switch event.keyCode {
+        case UInt16(kVK_LeftArrow):
+            moveBoardSelection(by: -1)
+            return true
+        case UInt16(kVK_RightArrow):
+            moveBoardSelection(by: 1)
+            return true
+        case UInt16(kVK_Return), UInt16(kVK_ANSI_KeypadEnter):
+            copySelectedItem()
+            return true
+        default:
+            return false
+        }
+    }
+
+    private func performNavigationKey(_ keyCode: Int64) {
+        switch keyCode {
+        case Int64(kVK_LeftArrow):
+            moveBoardSelection(by: -1)
+        case Int64(kVK_RightArrow):
+            moveBoardSelection(by: 1)
+        case Int64(kVK_Return), Int64(kVK_ANSI_KeypadEnter):
+            copySelectedItem()
+        default:
+            break
+        }
+    }
+
+    private func moveBoardSelection(by delta: Int) {
+        guard boardPanel.isVisible, !isHiding, contentModel.editingItemID == nil else { return }
+        contentModel.moveSelection(by: delta, in: store.items)
+    }
+
+    private func copySelectedItem() {
+        guard boardPanel.isVisible, !isHiding, contentModel.editingItemID == nil else { return }
+        let visible = contentModel.visibleItems(in: store.items)
+        let selected = contentModel.selectedID ?? visible.first?.id
+        guard let selected, let item = visible.first(where: { $0.id == selected }) else { return }
+        contentModel.copiedID = item.id
+        copyItem(item)
+    }
+
     private func installEventMonitors() {
         removeEventMonitors()
         if let local = NSEvent.addLocalMonitorForEvents(matching: .keyDown, handler: { [weak self] event in
@@ -309,6 +457,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     return event
                 }
                 self.hideBoard()
+                return nil
+            }
+            if self.consumePanelKey(event) {
                 return nil
             }
             return event
@@ -848,4 +999,58 @@ private extension NSColor {
 
 private extension Notification.Name {
     static let moneShowBoard = Notification.Name("com.local.mone.showBoard")
+}
+
+/// 方向键监听跑在事件线程上，只通过这把锁读取面板是否在接收左右键。
+private final class NavigationGate: @unchecked Sendable {
+    private struct State {
+        var enabled = false
+        var editing = false
+        var tap: CFMachPort?
+        var onKey: ((Int64) -> Void)?
+    }
+
+    private let lock = OSAllocatedUnfairLock(initialState: State())
+
+    func set(enabled: Bool? = nil, editing: Bool? = nil) {
+        lock.withLock { state in
+            if let enabled { state.enabled = enabled }
+            if let editing { state.editing = editing }
+        }
+    }
+
+    func setOnKey(_ handler: ((Int64) -> Void)?) {
+        lock.withLock { $0.onKey = handler }
+    }
+
+    func storeTap(_ tap: CFMachPort?) {
+        lock.withLock { $0.tap = tap }
+    }
+
+    func reenableIfNeeded(_ type: CGEventType) -> Bool {
+        guard type == .tapDisabledByTimeout || type == .tapDisabledByUserInput else { return false }
+        let tap = lock.withLock { $0.tap }
+        if let tap {
+            CGEvent.tapEnable(tap: tap, enable: true)
+        }
+        return true
+    }
+
+    func handle(keyCode: Int64, flags: CGEventFlags) -> Bool {
+        let handler = lock.withLock { state -> ((Int64) -> Void)? in
+            guard state.enabled, !state.editing else { return nil }
+            // 方向键常常带 numericPad 标志，不能据此过滤，否则左右键永远不会被接住。
+            let blocked = flags.intersection([.maskCommand, .maskShift, .maskAlternate, .maskControl])
+            guard blocked.isEmpty else { return nil }
+            switch keyCode {
+            case Int64(kVK_LeftArrow), Int64(kVK_RightArrow), Int64(kVK_Return), Int64(kVK_ANSI_KeypadEnter):
+                return state.onKey
+            default:
+                return nil
+            }
+        }
+        guard let handler else { return false }
+        handler(keyCode)
+        return true
+    }
 }

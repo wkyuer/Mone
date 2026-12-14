@@ -313,19 +313,7 @@ struct ContentView: View {
     // MARK: - Board
 
     private var filteredItems: [ClipItem] {
-        var result = store.items
-        switch model.tab {
-        case .all:
-            break
-        case .pinned:
-            result = result.filter(\.isPinned)
-        case .temp:
-            result = result.filter { !$0.isPinned && $0.categoryID == nil }
-        case .category(let id):
-            result = result.filter { $0.categoryID == id }
-        }
-        guard !model.query.isEmpty else { return result }
-        return result.filter { $0.searchableText.localizedCaseInsensitiveContains(model.query) }
+        model.visibleItems(in: store.items)
     }
 
     private var board: some View {
@@ -333,14 +321,26 @@ struct ContentView: View {
             if filteredItems.isEmpty {
                 emptyState
             } else {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 12) {
-                        ForEach(filteredItems) { item in
-                            card(item)
+                ScrollViewReader { proxy in
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 12) {
+                            ForEach(filteredItems) { item in
+                                card(item).id(item.id)
+                            }
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 14)
+                    }
+                    .onChange(of: model.selectedID, initial: true) { _, id in
+                        guard let id else { return }
+                        withAnimation(.easeOut(duration: 0.12)) {
+                            proxy.scrollTo(id, anchor: .center)
                         }
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 14)
+                    .onChange(of: filteredItems.map(\.id)) { _, ids in
+                        if let selectedID = model.selectedID, ids.contains(selectedID) { return }
+                        model.selectedID = ids.first
+                    }
                 }
             }
         }
@@ -365,7 +365,8 @@ struct ContentView: View {
     // MARK: - Card
 
     private func card(_ item: ClipItem) -> some View {
-        VStack(spacing: 0) {
+        let selected = model.selectedID == item.id || model.copiedID == item.id
+        return VStack(spacing: 0) {
             cardHeader(item)
             cardBody(item)
             cardFooter(item)
@@ -378,10 +379,11 @@ struct ContentView: View {
         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(model.copiedID == item.id ? Color(hex: "#2F80ED") : Color.primary.opacity(0.06), lineWidth: model.copiedID == item.id ? 2 : 1)
+                .strokeBorder(selected ? Color(hex: "#2F80ED") : Color.primary.opacity(0.06), lineWidth: selected ? 2 : 1)
         )
         .shadow(color: .black.opacity(0.07), radius: 3, x: 0, y: 1)
         .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .accessibilityAddTraits(model.selectedID == item.id ? .isSelected : [])
         .onTapGesture { copy(item) }
         .contextMenu { contextMenu(for: item) }
         .onDrag {
@@ -529,6 +531,7 @@ struct ContentView: View {
 
     private func copy(_ item: ClipItem) {
         flushActiveRename()
+        model.selectedID = item.id
         onCopy(item)
         model.copiedID = item.id
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
