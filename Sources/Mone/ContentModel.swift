@@ -1,4 +1,5 @@
 import Foundation
+import MoneCore
 
 enum BoardTab: Equatable {
     case all
@@ -32,6 +33,7 @@ final class ContentModel: ObservableObject {
     @Published var dropTargetCategoryID: UUID?
     @Published var editingItemID: UUID?
     @Published var editingName = ""
+    @Published var selectedID: UUID?
     @Published private(set) var hiddenBuiltinTabs: Set<BuiltinTab>
 
     private static let hiddenTabsKey = "mone.hiddenBuiltinTabs"
@@ -52,6 +54,30 @@ final class ContentModel: ObservableObject {
     func restoreBuiltinTab(_ builtin: BuiltinTab) {
         hiddenBuiltinTabs.remove(builtin)
         persistHiddenTabs()
+    }
+
+    func visibleItems(in items: [ClipItem]) -> [ClipItem] {
+        var result = items
+        switch tab {
+        case .all:
+            break
+        case .pinned:
+            result = result.filter(\.isPinned)
+        case .temp:
+            result = result.filter { !$0.isPinned && $0.categoryID == nil }
+        case .category(let id):
+            result = result.filter { $0.categoryID == id }
+        }
+        guard !query.isEmpty else { return result }
+        return result.filter { $0.searchableText.localizedCaseInsensitiveContains(query) }
+    }
+
+    func moveSelection(by delta: Int, in items: [ClipItem]) {
+        selectedID = BoardSelection.step(
+            selectedID: selectedID,
+            ids: visibleItems(in: items).map(\.id),
+            delta: delta
+        )
     }
 
     private func persistHiddenTabs() {
