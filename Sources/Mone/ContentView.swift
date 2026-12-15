@@ -313,19 +313,7 @@ struct ContentView: View {
     // MARK: - Board
 
     private var filteredItems: [ClipItem] {
-        var result = store.items
-        switch model.tab {
-        case .all:
-            break
-        case .pinned:
-            result = result.filter(\.isPinned)
-        case .temp:
-            result = result.filter { !$0.isPinned && $0.categoryID == nil }
-        case .category(let id):
-            result = result.filter { $0.categoryID == id }
-        }
-        guard !model.query.isEmpty else { return result }
-        return result.filter { $0.searchableText.localizedCaseInsensitiveContains(model.query) }
+        model.filteredItems(from: store)
     }
 
     private var board: some View {
@@ -333,18 +321,32 @@ struct ContentView: View {
             if filteredItems.isEmpty {
                 emptyState
             } else {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 12) {
-                        ForEach(filteredItems) { item in
-                            card(item)
+                ScrollViewReader { proxy in
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        LazyHStack(spacing: 12) {
+                            ForEach(filteredItems) { item in
+                                card(item)
+                                    .id(item.id)
+                            }
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 14)
+                    }
+                    .onChange(of: model.selectedItemID) { _, id in
+                        guard let id else { return }
+                        var transaction = Transaction()
+                        transaction.disablesAnimations = true
+                        withTransaction(transaction) {
+                            proxy.scrollTo(id, anchor: .center)
                         }
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 14)
                 }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+        .onChange(of: model.tab) { _, _ in model.ensureSelection(in: store) }
+        .onChange(of: model.query) { _, _ in model.ensureSelection(in: store) }
+        .onChange(of: store.items) { _, _ in model.ensureSelection(in: store) }
     }
 
     private var emptyState: some View {
@@ -378,11 +380,14 @@ struct ContentView: View {
         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(model.copiedID == item.id ? Color(hex: "#2F80ED") : Color.primary.opacity(0.06), lineWidth: model.copiedID == item.id ? 2 : 1)
+                .strokeBorder(cardBorderColor(for: item), lineWidth: cardBorderWidth(for: item))
         )
         .shadow(color: .black.opacity(0.07), radius: 3, x: 0, y: 1)
         .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .onTapGesture { copy(item) }
+        .onTapGesture {
+            model.selectedItemID = item.id
+            copy(item)
+        }
         .contextMenu { contextMenu(for: item) }
         .onDrag {
             model.draggingItemID = item.id
@@ -447,9 +452,11 @@ struct ContentView: View {
                    let image = NSImage(data: data) {
                     Image(nsImage: image)
                         .resizable()
+                        .interpolation(.medium)
                         .scaledToFill()
                         .frame(width: cardWidth, height: cardHeight - 52)
                         .clipped()
+                        .drawingGroup()
                 } else {
                     VStack(spacing: 6) {
                         Image(systemName: "photo")
@@ -510,6 +517,17 @@ struct ContentView: View {
             return Color(hex: category.colorHex)
         }
         return item.kind == .text ? Color(hex: "#2F80ED") : Color(hex: "#9B51E0")
+    }
+
+    private func cardBorderColor(for item: ClipItem) -> Color {
+        if model.selectedItemID == item.id || model.copiedID == item.id {
+            return Color(hex: "#2F80ED")
+        }
+        return Color.primary.opacity(0.06)
+    }
+
+    private func cardBorderWidth(for item: ClipItem) -> CGFloat {
+        (model.selectedItemID == item.id || model.copiedID == item.id) ? 2 : 1
     }
 
     private func tooltip(for item: ClipItem) -> String {

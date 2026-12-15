@@ -10,6 +10,8 @@
 	<string>Mone</string>
 	<key>CFBundleIconFile</key>
 	<string>AppIcon</string>
+	<key>CFBundleIconName</key>
+	<string>AppIcon</string>
 	<key>CFBundleIdentifier</key>
 	<string>com.local.qclip</string>
 	<key>CFBundleInfoDictionaryVersion</key>

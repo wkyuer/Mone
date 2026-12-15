@@ -20,8 +20,24 @@ codesign --force --sign - --entitlements "$ROOT/Resources/MoneFinder.entitlement
 
 cp "$BIN_DIR/Mone" "$APP/Contents/MacOS/Mone"
 cp "$ROOT/Resources/Info.plist" "$APP/Contents/Info.plist"
-cp "$ROOT/assets/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
+printf 'APPL????' > "$APP/Contents/PkgInfo"
+
+# 每次从 iconset 重新生成 icns，避免旧缓存/坏文件导致 Finder 显示通用图标。
+if [[ -d "$ROOT/assets/Mone.iconset" ]]; then
+  iconutil -c icns "$ROOT/assets/Mone.iconset" -o "$APP/Contents/Resources/AppIcon.icns"
+else
+  cp "$ROOT/assets/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
+fi
+# 同步仓库内的 AppIcon.icns，方便直接分发 assets。
+cp "$APP/Contents/Resources/AppIcon.icns" "$ROOT/assets/AppIcon.icns"
 
 codesign --force --sign - "$APP"
+
+# 刷新 Launch Services / Finder 图标绑定。
+LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+if [[ -x "$LSREGISTER" ]]; then
+  "$LSREGISTER" -f "$APP" >/dev/null 2>&1 || true
+fi
+touch "$APP"
 
 echo "Built $APP"

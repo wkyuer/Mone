@@ -7,13 +7,26 @@ import ServiceManagement
 import SwiftUI
 
 private final class BoardPanel: NSPanel {
+    var handleKeyDown: ((NSEvent) -> Bool)?
+
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
+
+    override func keyDown(with event: NSEvent) {
+        if handleKeyDown?(event) == true { return }
+        super.keyDown(with: event)
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if handleKeyDown?(event) == true { return true }
+        return super.performKeyEquivalent(with: event)
+    }
 }
 
 private final class BoardHostingView<Content: View>: NSHostingView<Content> {
     // 面板不抢焦点时，第一次点击也要直接落到卡片/按钮上。
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override var acceptsFirstResponder: Bool { true }
 }
 
 @MainActor
@@ -24,6 +37,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let monitor = ClipboardMonitor()
     private let hotKey = HotKeyManager()
     private let escHotKey = HotKeyManager(signature: 0x4D4F4E45)
+    private let boardKeyTap = BoardNavigationTap()
     private let contentModel = ContentModel()
 
     private var sync: LanSync!
@@ -35,6 +49,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var isHiding = false
     private var previousApp: NSRunningApplication?
     private var didPromptAccessibility = false
+    private weak var cachedBoardScrollView: NSScrollView?
     private var cancellables = Set<AnyCancellable>()
 
     private let boardHeight: CGFloat = 300
@@ -170,6 +185,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         boardPanel.isMovable = false
         boardPanel.animationBehavior = .none
         boardPanel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+        boardPanel.handleKeyDown = { [weak self] event in
+            self?.handleBoardKeyDown(event) ?? false
+        }
         boardPanel.contentView = BoardHostingView(
             rootView: ContentView(
                 model: contentModel,
@@ -186,6 +204,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         )
     }
 
+    @discardableResult
+    private func handleBoardKeyDown(_ event: NSEvent) -> Bool {
+        if contentModel.editingItemID != nil || contentModel.isSearching {
+            return false
+        }
+        switch Int(event.keyCode) {
+        case kVK_Escape:
+            hideBoard()
+            return true
+        case kVK_LeftArrow:
+            moveBoardSelection(by: -1)
+            return true
+        case kVK_RightArrow:
+            moveBoardSelection(by: 1)
+            return true
+        case kVK_Return, kVK_ANSI_KeypadEnter:
+            confirmBoardSelection()
+            return true
+        case kVK_Tab:
+            let forward = !event.modifierFlags.contains(.shift)
+            moveBoardTab(by: forward ? 1 : -1)
+            return true
+        default:
+            return false
+        }
+    }
+
     private func configureHotKey() {
         hotKey.onPress = { [weak self] in
             self?.toggleBoard()
@@ -199,11 +244,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard let self, self.contentModel.editingItemID == nil else { return }
             self.hideBoard()
         }
-        // 名字就地编辑期间让 Esc 交给输入框取消，而不是关闭面板。
-        contentModel.$editingItemID
+        boardKeyTap.onLeft = { [weak self] in
+            self?.moveBoardSelection(by: -1)
+        }
+        boardKeyTap.onRight = { [weak self] in
+            self?.moveBoardSelection(by: 1)
+        }
+        boardKeyTap.onReturn = { [weak self] in
+            self?.confirmBoardSelection()
+        }
+        boardKeyTap.onTab = { [weak self] forward in
+            self?.moveBoardTab(by: forward ? 1 : -1)
+        }
+        // 名字就地编辑 / 搜索期间把方向键和 Esc 还给输入框。
+        Publishers.CombineLatest(contentModel.$editingItemID, contentModel.$isSearching)
             .dropFirst()
-            .sink { [weak self] editingID in
+            .sink { [weak self] editingID, isSearching in
                 guard let self, self.boardPanel.isVisible else { return }
+                let allowNav = editingID == nil && !isSearching
+                self.boardKeyTap.setEnabled(allowNav)
                 if editingID == nil {
                     self.escHotKey.register(keyCode: UInt32(kVK_Escape), modifiers: 0)
                 } else {
@@ -211,6 +270,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 }
             }
             .store(in: &cancellables)
+    }
+
+    private func moveBoardSelection(by delta: Int) {
+        guard boardPanel.isVisible,
+              contentModel.editingItemID == nil,
+              !contentModel.isSearching else { return }
+        contentModel.moveSelection(by: delta, in: store)
+    }
+
+    private func moveBoardTab(by delta: Int) {
+        guard boardPanel.isVisible,
+              contentModel.editingItemID == nil,
+              !contentModel.isSearching else { return }
+        contentModel.moveTab(by: delta, categories: categoryStore.categories, store: store)
+    }
+
+    private func confirmBoardSelection() {
+        guard boardPanel.isVisible,
+              contentModel.editingItemID == nil,
+              !contentModel.isSearching,
+              let item = contentModel.selectedItem(in: store) else { return }
+        copyItem(item)
     }
 
     private func targetScreen() -> NSScreen {
@@ -236,6 +317,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         contentModel.isSearching = false
         contentModel.query = ""
         contentModel.editingItemID = nil
+        contentModel.ensureSelection(in: store)
         capturePreviousApp()
         let screen = targetScreen()
         let target = boardFrame(for: screen)
@@ -244,10 +326,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         boardPanel.setFrame(start, display: false)
         boardPanel.alphaValue = 0
-        // 只显示、不夺取键盘焦点，原应用的光标保持闪烁；点击面板后才成为 key window。
+        // 不夺取键盘焦点，原应用光标保持；←→↩ 靠辅助功能 event tap（与自动粘贴同一权限）。
         boardPanel.orderFrontRegardless()
         installEventMonitors()
         escHotKey.register(keyCode: UInt32(kVK_Escape), modifiers: 0)
+        startBoardNavigation()
 
         NSAnimationContext.runAnimationGroup { context in
             context.duration = 0.18
@@ -255,6 +338,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             boardPanel.animator().setFrame(target, display: true)
             boardPanel.animator().alphaValue = 1
         }
+    }
+
+    private func startBoardNavigation() {
+        if boardKeyTap.start() {
+            boardKeyTap.setEnabled(contentModel.editingItemID == nil && !contentModel.isSearching)
+            return
+        }
+        // 无辅助功能时建不了 tap：临时成为 key，至少能左右选。不在这里弹系统授权框，避免每次开面板都弹。
+        boardPanel.makeKey()
+        if let contentView = boardPanel.contentView {
+            boardPanel.makeFirstResponder(contentView)
+        }
+    }
+
+    /// - Parameter prompt: 仅在本进程生命周期内弹一次系统授权；已授权或已提示过则不再弹。
+    private func ensureAccessibility(prompt: Bool) -> Bool {
+        if AXIsProcessTrusted() { return true }
+        guard prompt, !didPromptAccessibility else { return false }
+        didPromptAccessibility = true
+        let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+        return AXIsProcessTrustedWithOptions(options)
     }
 
     /// 面板收起前保存正在编辑的名字，避免输入内容丢失。
@@ -281,6 +385,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         commitActiveRename()
         isHiding = true
         escHotKey.unregister()
+        boardKeyTap.stop()
+        contentModel.selectedItemID = nil
+        cachedBoardScrollView = nil
         removeEventMonitors()
         var target = boardPanel.frame
         target.origin.y -= boardHeight + 24
@@ -304,14 +411,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         removeEventMonitors()
         if let local = NSEvent.addLocalMonitorForEvents(matching: .keyDown, handler: { [weak self] event in
             guard let self else { return event }
-            if event.keyCode == 53 {
-                if self.contentModel.editingItemID != nil {
-                    return event
-                }
-                self.hideBoard()
-                return nil
-            }
-            return event
+            return self.handleBoardKeyDown(event) ? nil : event
         }) {
             eventMonitors.append(local)
         }
@@ -330,11 +430,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             eventMonitors.append(global)
         }
         if let local = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel, handler: { [weak self] event in
+            guard let self else { return event }
+            // 触控板横向手势走原生滚动，避免和手动映射抢事件。
+            if event.hasPreciseScrollingDeltas, abs(event.scrollingDeltaX) >= abs(event.scrollingDeltaY) {
+                return event
+            }
             let dx = event.scrollingDeltaX
             let dy = event.scrollingDeltaY
             let precise = event.hasPreciseScrollingDeltas
             let consumed = MainActor.assumeIsolated {
-                self?.scrollBoard(dx: dx, dy: dy, precise: precise) ?? false
+                self.scrollBoard(dx: dx, dy: dy, precise: precise)
             }
             return consumed ? nil : event
         }) {
@@ -342,35 +447,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    // 鼠标滚轮纵向滚动时，把卡片横向列表一起滚动（触控板横向滑动保持原生行为）。
+    // 鼠标滚轮 / 触控板纵向滑动时映射为横向滚动；横向手势仍交给系统。
     private func scrollBoard(dx: CGFloat, dy: CGFloat, precise: Bool) -> Bool {
         guard boardPanel.isVisible else { return false }
         guard abs(dy) > abs(dx), dy != 0 else { return false }
         guard let scrollView = horizontalBoardScrollView() else { return false }
         let clip = scrollView.contentView
-        let maxX = max(0, (scrollView.documentView?.frame.width ?? 0) - clip.bounds.width)
+        let documentWidth = scrollView.documentView?.frame.width ?? 0
+        let maxX = max(0, documentWidth - clip.bounds.width)
         guard maxX > 0 else { return false }
 
-        let factor: CGFloat = precise ? 1 : 28
+        // 触控板：1:1；鼠标滚轮：放大步长。动量阶段同样走这里，保持连贯。
+        let factor: CGFloat = precise ? 1 : 36
         let x = min(max(0, clip.bounds.origin.x - dy * factor), maxX)
-        clip.scroll(to: NSPoint(x: x, y: clip.bounds.origin.y))
+
+        // 关闭隐式动画，避免每帧 ease 造成拖沓感。
+        NSAnimationContext.beginGrouping()
+        NSAnimationContext.current.duration = 0
+        clip.setBoundsOrigin(NSPoint(x: x, y: clip.bounds.origin.y))
         scrollView.reflectScrolledClipView(clip)
+        NSAnimationContext.endGrouping()
         return true
     }
 
     private func horizontalBoardScrollView() -> NSScrollView? {
+        if let cached = cachedBoardScrollView, cached.window != nil {
+            return cached
+        }
         guard let root = boardPanel.contentView else { return nil }
-        return firstOverflowingScrollView(in: root)
+        let found = firstHorizontalScrollView(in: root)
+        cachedBoardScrollView = found
+        return found
     }
 
-    private func firstOverflowingScrollView(in view: NSView) -> NSScrollView? {
-        if let scrollView = view as? NSScrollView,
-           let document = scrollView.documentView,
-           document.frame.width > scrollView.contentView.bounds.width + 1 {
-            return scrollView
+    private func firstHorizontalScrollView(in view: NSView) -> NSScrollView? {
+        if let scrollView = view as? NSScrollView {
+            let documentWidth = scrollView.documentView?.frame.width ?? 0
+            // 横向板：文档更宽，或尚未完成布局时也先缓存第一个 ScrollView。
+            if documentWidth > scrollView.contentView.bounds.width + 1
+                || scrollView.contentView.bounds.width > 0 {
+                return scrollView
+            }
         }
         for subview in view.subviews {
-            if let found = firstOverflowingScrollView(in: subview) {
+            if let found = firstHorizontalScrollView(in: subview) {
                 return found
             }
         }
@@ -696,28 +816,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         monitor.markHandled()
         broadcast(item)
 
-        let target = previousApp
+        let target = previousApp ?? NSWorkspace.shared.frontmostApplication.flatMap { app in
+            (app.bundleIdentifier != Bundle.main.bundleIdentifier
+                && app.processIdentifier != ProcessInfo.processInfo.processIdentifier) ? app : nil
+        }
         previousApp = nil
         hideBoard()
-        guard let target else { return }
 
         // 等面板收起后把焦点还给原应用，再模拟 ⌘V 粘贴到原光标处。
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) { [weak self] in
-            target.activate()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+        // macOS 14+ 必须用 yieldActivation，旧的 activateIgnoringOtherApps 已无效。
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
+            if let target {
+                NSApp.yieldActivation(to: target)
+                _ = target.activate(from: .current, options: [.activateAllWindows])
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
                 self?.postPasteShortcut()
             }
         }
     }
 
     private func postPasteShortcut() {
-        guard AXIsProcessTrusted() else {
-            guard !didPromptAccessibility else { return }
-            didPromptAccessibility = true
-            let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
-            _ = AXIsProcessTrustedWithOptions(options)
-            return
-        }
+        // 内容已在剪贴板；无辅助功能时不反复弹窗/打开设置，面板上的警告图标可点去授权。
+        guard ensureAccessibility(prompt: true) else { return }
 
         let source = CGEventSource(stateID: .combinedSessionState)
         let keyV = CGKeyCode(kVK_ANSI_V)
