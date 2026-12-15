@@ -58,11 +58,14 @@ Mone 是一个原生 macOS 菜单栏剪贴板管理器：按下快捷键，屏�
 ## 构建与安装
 
 ```bash
-bash scripts/build-app.sh    # 构建，产出 dist/Mone.app
-bash scripts/install-app.sh  # 构建 + 安装到 /Applications + 注册 Finder 扩展
+bash scripts/build-app.sh     # 构建，产出 dist/Mone.app
+bash scripts/install-app.sh   # 构建 + 安装到 /Applications + 注册 Finder 扩展
+bash scripts/package-dmg.sh   # 构建可分发安装包：dist/Mone-*.dmg 与 dist/Mone-*.zip
 ```
 
-> 使用 ad-hoc 签名，每次重新构建后需在 系统设置 → 隐私与安全性 → 辅助功能 中重新授权一次。
+DMG 打开后把 `Mone.app` 拖到 `Applications` 即可安装；ZIP 解压后同样得到 `Mone.app`。
+
+> 使用 ad-hoc 签名，每次重新构建 / 安装后需在 系统设置 → 隐私与安全性 → 辅助功能 中重新授权一次。
 
 ## 数据与隐私
 
