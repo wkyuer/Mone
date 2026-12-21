@@ -28,11 +28,16 @@ final class ContentModel: ObservableObject {
     @Published var isSearching = false
     @Published var copiedID: UUID?
     @Published var selectedItemID: UUID?
+    /// 每次唤出面板递增，用于重置横向滚动位置。
+    @Published var boardSession = 0
     @Published var showClearConfirm = false
+    @Published var showClearTabConfirm = false
     @Published var tab: BoardTab = .all
     @Published var draggingCategoryID: UUID?
     @Published var draggingItemID: UUID?
     @Published var dropTargetCategoryID: UUID?
+    @Published var dropFlashCategoryID: UUID?
+    @Published var dropTargetBuiltin: BuiltinTab?
     @Published var editingItemID: UUID?
     @Published var editingName = ""
     @Published private(set) var hiddenBuiltinTabs: Set<BuiltinTab>
@@ -42,6 +47,22 @@ final class ContentModel: ObservableObject {
     init() {
         let stored = UserDefaults.standard.stringArray(forKey: Self.hiddenTabsKey) ?? []
         hiddenBuiltinTabs = Set(stored.compactMap(BuiltinTab.init(rawValue:)))
+    }
+
+    func clearDragState() {
+        draggingCategoryID = nil
+        draggingItemID = nil
+        dropTargetCategoryID = nil
+        dropTargetBuiltin = nil
+    }
+
+    func flashDrop(categoryID: UUID) {
+        dropFlashCategoryID = categoryID
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in
+            if self?.dropFlashCategoryID == categoryID {
+                self?.dropFlashCategoryID = nil
+            }
+        }
     }
 
     func hideBuiltinTab(_ builtin: BuiltinTab) {
@@ -81,15 +102,21 @@ final class ContentModel: ObservableObject {
         selectedItemID = items.first?.id
     }
 
+    /// 每次打开面板 / 切换标签时，光标固定到当前列表第一项（最新）。
+    func selectFirstItem(in store: HistoryStore) {
+        selectedItemID = filteredItems(from: store).first?.id
+    }
+
     func moveSelection(by delta: Int, in store: HistoryStore) {
         let items = filteredItems(from: store)
         guard !items.isEmpty else {
             selectedItemID = nil
             return
         }
+        // 无有效选中时从第一项起算，避免旧逻辑在按 ← 时跳到最后一项。
         guard let selectedItemID,
               let index = items.firstIndex(where: { $0.id == selectedItemID }) else {
-            self.selectedItemID = delta < 0 ? items.last?.id : items.first?.id
+            self.selectedItemID = items.first?.id
             return
         }
         let next = min(max(0, index + delta), items.count - 1)
@@ -99,6 +126,16 @@ final class ContentModel: ObservableObject {
     func selectedItem(in store: HistoryStore) -> ClipItem? {
         guard let selectedItemID else { return nil }
         return store.items.first(where: { $0.id == selectedItemID })
+    }
+
+    func currentTabTitle(categories: [ClipCategory]) -> String {
+        switch tab {
+        case .all: return "全部"
+        case .pinned: return "常用"
+        case .temp: return "临时"
+        case .category(let id):
+            return categories.first(where: { $0.id == id })?.name ?? "当前标签"
+        }
     }
 
     func visibleTabs(categories: [ClipCategory]) -> [BoardTab] {
@@ -120,7 +157,7 @@ final class ContentModel: ObservableObject {
         let count = tabs.count
         let next = (current + delta % count + count) % count
         tab = tabs[next]
-        ensureSelection(in: store)
+        selectFirstItem(in: store)
     }
 
     private func persistHiddenTabs() {

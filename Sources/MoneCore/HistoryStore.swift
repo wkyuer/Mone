@@ -141,7 +141,20 @@ public final class HistoryStore: ObservableObject {
     }
 
     public func clearUnpinned() {
-        items.removeAll { !$0.isPinned }
+        // 常用与已归入标签的内容保留，只清临时历史。
+        items.removeAll { !$0.isPinned && $0.categoryID == nil }
+        cleanupImages()
+        save()
+    }
+
+    public func clearPinned() {
+        items.removeAll { $0.isPinned }
+        cleanupImages()
+        save()
+    }
+
+    public func clearItems(in categoryID: UUID) {
+        items.removeAll { $0.categoryID == categoryID }
         cleanupImages()
         save()
     }

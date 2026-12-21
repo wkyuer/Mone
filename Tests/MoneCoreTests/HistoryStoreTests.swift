@@ -53,4 +53,56 @@ struct HistoryStoreTests {
         #expect(store.items.contains { $0.text == "pinned" && $0.isPinned })
         #expect(store.items.count <= 400)
     }
+
+    @Test @MainActor
+    func clearUnpinnedKeepsPinnedAndCategorized() throws {
+        let directory = makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let store = HistoryStore(directory: directory)
+        store.addText("temp")
+        store.addText("tagged")
+        store.addText("pinned")
+
+        if let tagged = store.items.first(where: { $0.text == "tagged" }) {
+            store.assign(categoryID: UUID(), to: tagged)
+        }
+        if let pinned = store.items.first(where: { $0.text == "pinned" }) {
+            store.togglePin(pinned)
+        }
+
+        store.clearUnpinned()
+
+        #expect(store.items.contains { $0.text == "temp" } == false)
+        #expect(store.items.contains { $0.text == "tagged" })
+        #expect(store.items.contains { $0.text == "pinned" && $0.isPinned })
+        #expect(store.items.count == 2)
+    }
+
+    @Test @MainActor
+    func clearCurrentTagRemovesOnlyThatTag() throws {
+        let directory = makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let store = HistoryStore(directory: directory)
+        store.addText("temp")
+        store.addText("git")
+        store.addText("pinned")
+        let categoryID = UUID()
+        if let tagged = store.items.first(where: { $0.text == "git" }) {
+            store.assign(categoryID: categoryID, to: tagged)
+        }
+        if let pinned = store.items.first(where: { $0.text == "pinned" }) {
+            store.togglePin(pinned)
+        }
+
+        store.clearItems(in: categoryID)
+        #expect(store.items.contains { $0.text == "git" } == false)
+        #expect(store.items.contains { $0.text == "temp" })
+        #expect(store.items.contains { $0.text == "pinned" })
+
+        store.clearPinned()
+        #expect(store.items.contains { $0.text == "pinned" } == false)
+        #expect(store.items.contains { $0.text == "temp" })
+    }
 }

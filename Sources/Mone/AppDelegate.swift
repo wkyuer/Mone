@@ -317,7 +317,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         contentModel.isSearching = false
         contentModel.query = ""
         contentModel.editingItemID = nil
-        contentModel.ensureSelection(in: store)
+        // 每次唤出都回到第一项，并重置滚动，避免停在很早之前的卡片上。
+        contentModel.selectFirstItem(in: store)
+        contentModel.boardSession &+= 1
         capturePreviousApp()
         let screen = targetScreen()
         let target = boardFrame(for: screen)
@@ -387,6 +389,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         escHotKey.unregister()
         boardKeyTap.stop()
         contentModel.selectedItemID = nil
+        contentModel.clearDragState()
         cachedBoardScrollView = nil
         removeEventMonitors()
         var target = boardPanel.frame
